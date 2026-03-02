@@ -156,6 +156,40 @@ class MCUManager {
         throw new Error(`Unsupported transport: ${transport}`);
     }
 
+    /**
+     * Attach to an existing BLE GATT server (e.g. already connected via NUS).
+     * Discovers the SMP service and characteristic on that server without
+     * prompting for a new device.  The caller is responsible for the underlying
+     * BLE connection lifecycle — disconnect() on this instance only tears down
+     * the SMP characteristic subscription, it does NOT disconnect the GATT link.
+     */
+    async connectWithServer(server) {
+        this.setTransport('ble');
+        this._userRequestedDisconnect = false;
+        this._service = await server.getPrimaryService(this.SERVICE_UUID);
+        this._characteristic = await this._service.getCharacteristic(this.CHARACTERISTIC_UUID);
+        this._characteristic.addEventListener('characteristicvaluechanged', this._notification.bind(this));
+        await this._characteristic.startNotifications();
+        this._mtu = server.mtu || this._mtu;
+        this._logger.info(`MCUManager attached to existing server (MTU=${this._mtu})`);
+    }
+
+    /**
+     * Detach from the SMP characteristic without disconnecting the GATT link.
+     * Use this after connectWithServer() when done with SMP operations.
+     */
+    async detach() {
+        if (this._characteristic) {
+            try {
+                await this._characteristic.stopNotifications();
+            } catch { /* ignore */ }
+            this._characteristic = null;
+        }
+        this._service = null;
+        this._uploadIsInProgress = false;
+        this._buffer = new Uint8Array();
+    }
+
     async _connectBle(filters) {
         try {
             if (this._bleDisconnectListener && this._device) {
@@ -992,6 +1026,39 @@ class MCUManager {
         }
 
         return this._sendMessage(MGMT_OP_WRITE, MGMT_GROUP_ID_SHELL, 0, { argv });
+    }
+
+    /**
+     * Query the status (size) of a file on the device filesystem.
+     * Sends SMP FS group, FILE_STATUS command.
+     *
+     * @param {string} path  Absolute path on device (e.g. /lvgl_lfs/apps/my_app_ext/app.llext)
+     * @returns {Promise<{len: number}>}  Resolves with file length, rejects if file not found
+     */
+    cmdFileStatus(path) {
+        return new Promise((resolve, reject) => {
+            const prevCallback = this._messageCallback;
+            const timeout = setTimeout(() => {
+                this._messageCallback = prevCallback;
+                reject(new Error('File status timeout'));
+            }, 5000);
+
+            this._messageCallback = (msg) => {
+                if (msg.group === MGMT_GROUP_ID_FS && msg.id === FS_MGMT_ID_FILE_STATUS) {
+                    clearTimeout(timeout);
+                    this._messageCallback = prevCallback;
+                    if (msg.data.rc && msg.data.rc !== 0) {
+                        reject(new Error(`FS status error rc=${msg.data.rc}`));
+                    } else {
+                        resolve({ len: msg.data.len || 0 });
+                    }
+                } else if (prevCallback) {
+                    prevCallback(msg);
+                }
+            };
+
+            this._sendMessage(MGMT_OP_READ, MGMT_GROUP_ID_FS, FS_MGMT_ID_FILE_STATUS, { name: path });
+        });
     }
 
     _hash(image) {
